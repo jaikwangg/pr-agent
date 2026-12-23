@@ -30,7 +30,7 @@ from pr_agent.commands.pr_reviewer import PRReviewer
 from pr_agent.config_loader import get_settings, safe_request_cycle_context
 from pr_agent.doctor import PROVIDER_AUTH_CORRECTIONS, missing_provider_key_env_vars
 from pr_agent.git_providers import get_git_provider_with_context
-from pr_agent.git_providers.github_provider import IncompletePullRequestFilesError
+from pr_agent.git_providers.github_provider import GithubProvider, IncompletePullRequestFilesError
 from pr_agent.git_providers.utils import apply_host_settings, apply_repo_settings
 from pr_agent.log import get_logger, setup_logger
 from pr_agent.servers.github_common import (
@@ -91,6 +91,40 @@ def get_list_setting_or_env(key, fallback=None):
         except json.JSONDecodeError:
             pass
     return normalize_setting_list(value)
+
+
+_WRITE_ACCESS_ROLES = frozenset({"admin", "maintain", "write"})
+
+
+def _commenter_has_write_access(event_payload) -> bool:
+    """Whether the comment's author has admin, maintain or write access to the repository.
+
+    Ask GitHub for the role, as this repository's own pr-agent-review workflow does: author_association
+    alone also admits triage and read roles. Fail closed when the login, the repository or the answer is missing.
+    """
+    comment_user = (event_payload.get("comment") or {}).get("user") or {}
+    login = comment_user.get("login") if isinstance(comment_user, dict) else None
+    repo_full_name = (event_payload.get("repository") or {}).get("full_name")
+    if not login or not repo_full_name:
+        get_logger().info("Refusing comment command: the event names no commenter or repository")
+        return False
+    try:
+        repo = GithubProvider().github_client.get_repo(repo_full_name, lazy=True)
+        role = repo.get_collaborator_role_name(login)
+    except Exception as e:
+        get_logger().warning(f"Refusing comment command: permission lookup failed ({type(e).__name__})")
+        return False
+    return str(role).strip().lower() in _WRITE_ACCESS_ROLES
+
+
+def _comment_command_allowed(event_payload) -> bool:
+    allow_all = get_setting_or_env("GITHUB_ACTION_CONFIG.ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS", False)
+    if is_true(allow_all, setting_name="github_action_config.allow_comment_commands_without_write_access"):
+        return True
+    if _commenter_has_write_access(event_payload):
+        return True
+    get_logger().info("Skipping comment command: the commenter does not have write access to the repository")
+    return False
 
 
 def _refresh_shared_provider(pr_url):
@@ -356,6 +390,13 @@ async def run_action():
         get_logger().info(f"github action: failed to apply repo settings: {e}")
     if GITHUB_EVENT_NAME not in ("pull_request", "pull_request_target", "workflow_run"):
         settings_provider = None
+
+    # Comment commands spend the operator's model key and can rewrite the PR description, so on a public
+    # repository only commenters with write access may run them unless the operator opts out.
+    if GITHUB_EVENT_NAME in ("issue_comment", "pull_request_review_comment") and not _comment_command_allowed(
+        event_payload
+    ):
+        return
 
     if (
         GITHUB_EVENT_NAME in ("pull_request", "pull_request_target", "workflow_run", "pull_request_review")

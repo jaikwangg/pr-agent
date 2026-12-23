@@ -20,6 +20,8 @@ from pr_agent.git_providers import utils as git_utils
 from pr_agent.git_providers.github_provider import GithubProvider, IncompletePullRequestFilesError
 from pr_agent.servers import github_action_runner
 
+_REAL_COMMENTER_HAS_WRITE_ACCESS = github_action_runner._commenter_has_write_access
+
 
 @pytest.fixture(autouse=True)
 def _provider_key_gate_passes(monkeypatch):
@@ -27,6 +29,7 @@ def _provider_key_gate_passes(monkeypatch):
     Tests of either gate override the corresponding attribute again."""
     monkeypatch.setattr(github_action_runner, "missing_provider_key_env_vars", lambda: None)
     monkeypatch.setattr(github_action_runner, "enforce_request_policy", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(github_action_runner, "_commenter_has_write_access", lambda _event_payload: True)
 
 
 def test_is_true_accepts_bool_and_case_insensitive_true_string():
@@ -695,6 +698,123 @@ async def test_issue_comment_from_bot_sender_is_skipped(monkeypatch, tmp_path, r
     await github_action_runner.run_action()
 
     assert handled == []  # bot comment skipped; no command handled
+
+
+def _install_commenter_role(monkeypatch, role=None, error=None):
+    """Answer the collaborator permission lookup with ``role`` (or raise ``error``) and record each call."""
+    lookups = []
+
+    class FakeRepo:
+        def __init__(self, full_name):
+            self.full_name = full_name
+
+        def get_collaborator_role_name(self, login):
+            lookups.append((self.full_name, login))
+            if error is not None:
+                raise error
+            return role
+
+    class FakeClient:
+        def get_repo(self, full_name, lazy=False):
+            assert lazy is True
+            return FakeRepo(full_name)
+
+    class FakeGithubProvider:
+        def __init__(self):
+            self.github_client = FakeClient()
+
+    monkeypatch.setattr(github_action_runner, "_commenter_has_write_access", _REAL_COMMENTER_HAS_WRITE_ACCESS)
+    monkeypatch.setattr(github_action_runner, "GithubProvider", FakeGithubProvider)
+    return lookups
+
+
+def _with_commenter(event_path, login="outsider", repo_full_name="org/repo"):
+    payload = json.loads(event_path.read_text())
+    if login is not None:
+        payload["comment"]["user"] = {"login": login, "type": "User"}
+    if repo_full_name is not None:
+        payload["repository"] = {"full_name": repo_full_name}
+    event_path.write_text(json.dumps(payload))
+    return event_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,runs", [
+    ("admin", True), ("maintain", True), ("write", True), ("Write", True),
+    ("triage", False), ("read", False), ("none", False), (None, False),
+])
+@pytest.mark.parametrize("event_name", ["issue_comment", "pull_request_review_comment"])
+async def test_comment_command_runs_only_for_commenters_with_write_access(
+    monkeypatch, tmp_path, restore_github_settings, event_name, role, runs
+):
+    """#5212: on a public repository any account could run /describe or /review on the operator's key."""
+    handled = []
+    _patch_issue_comment_deps(monkeypatch, handled)
+    lookups = _install_commenter_role(monkeypatch, role=role)
+    if event_name == "issue_comment":
+        event_path = _write_issue_comment_event_with_body(tmp_path, "/describe")
+    else:
+        event_path = _write_review_comment_event_with_body(tmp_path, "/review")
+    _install_action_env(monkeypatch, tmp_path, _with_commenter(event_path), event_name)
+    monkeypatch.delenv("GITHUB_ACTION_CONFIG.ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS", raising=False)
+
+    await github_action_runner.run_action()
+
+    assert lookups == [("org/repo", "outsider")]
+    assert bool(handled) is runs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("login,repo_full_name", [(None, "org/repo"), ("outsider", None)])
+async def test_comment_command_is_refused_when_the_event_names_no_commenter_or_repository(
+    monkeypatch, tmp_path, restore_github_settings, login, repo_full_name
+):
+    handled = []
+    _patch_issue_comment_deps(monkeypatch, handled)
+    lookups = _install_commenter_role(monkeypatch, role="admin")
+    event_path = _with_commenter(
+        _write_issue_comment_event_with_body(tmp_path, "/review"), login=login, repo_full_name=repo_full_name
+    )
+    _install_action_env(monkeypatch, tmp_path, event_path, "issue_comment")
+
+    await github_action_runner.run_action()
+
+    assert lookups == []
+    assert handled == []
+
+
+@pytest.mark.asyncio
+async def test_comment_command_is_refused_when_the_permission_lookup_fails(
+    monkeypatch, tmp_path, restore_github_settings
+):
+    handled = []
+    _patch_issue_comment_deps(monkeypatch, handled)
+    lookups = _install_commenter_role(monkeypatch, error=GithubException(403, {"message": "Forbidden"}, None))
+    event_path = _with_commenter(_write_issue_comment_event_with_body(tmp_path, "/review"), login="maintainer")
+    _install_action_env(monkeypatch, tmp_path, event_path, "issue_comment")
+
+    await github_action_runner.run_action()
+
+    assert lookups == [("org/repo", "maintainer")]
+    assert handled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,runs", [("true", True), ("false", False), ("", False)])
+async def test_operator_can_allow_comment_commands_without_write_access(
+    monkeypatch, tmp_path, restore_github_settings, value, runs
+):
+    handled = []
+    _patch_issue_comment_deps(monkeypatch, handled)
+    lookups = _install_commenter_role(monkeypatch, role="read")
+    event_path = _with_commenter(_write_issue_comment_event_with_body(tmp_path, "/review"))
+    _install_action_env(monkeypatch, tmp_path, event_path, "issue_comment")
+    get_settings().set("GITHUB_ACTION_CONFIG.ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS", value)
+
+    await github_action_runner.run_action()
+
+    assert bool(handled) is runs
+    assert lookups == ([] if runs else [("org/repo", "outsider")])
 
 
 @pytest.mark.asyncio

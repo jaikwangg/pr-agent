@@ -197,7 +197,8 @@ def should_skip_config_key(section: str, key: str, skip_keys=()) -> bool:
 # github_action_config.fail_on_command_errors decides whether a command's recorded failure fails the
 # GitHub Action. The runner reads it after the command has applied its arguments, so a comment
 # such as `/review --github_action_config.fail_on_command_errors=false` could turn a failed review
-# into a green workflow; the workflow's operator sets it instead.
+# into a green workflow; the workflow's operator sets it instead. allow_comment_commands_without_write_access
+# decides whether a commenter without write access may run commands at all, so no comment may set it.
 # reasoning_effort, openrouter.reasoning_max_tokens and pr_similar_issue.max_issues_to_scan raise
 # model spend, and add_user_to_requests / litellm.add_session_id_to_requests send the PR's host and
 # repository path to the model provider. litellm.turn_off_message_logging sets a LiteLLM process
@@ -219,7 +220,7 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
         "skip_unchanged_diff",
         "system_instructions",
     }),
-    "github_action_config": frozenset({"fail_on_command_errors"}),
+    "github_action_config": frozenset({"allow_comment_commands_without_write_access", "fail_on_command_errors"}),
     "ignore": frozenset({"regex"}),
     "litellm": frozenset({"add_session_id_to_requests", "turn_off_message_logging"}),
     "openrouter": frozenset({"reasoning_effort", "reasoning_max_tokens"}),
