@@ -143,6 +143,12 @@ FORBIDDEN_ARGS = [
     "--GITHUB_ACTION_CONFIG.FAIL_ON_COMMAND_ERRORS=false",
     "--github_action_config__fail_on_command_errors=false",
     '--github_action_config={"fail_on_command_errors": false}',
+    # allow_comment_commands_without_write_access decides whether a commenter without write access may
+    # run comment commands, so a comment must not be able to turn it on.
+    "--github_action_config.allow_comment_commands_without_write_access=true",
+    "--GITHUB_ACTION_CONFIG.ALLOW_COMMENT_COMMANDS_WITHOUT_WRITE_ACCESS=true",
+    "--github_action_config__allow_comment_commands_without_write_access=true",
+    '--github_action_config={"allow_comment_commands_without_write_access": true}',
     # Resource, write, and regex controls stay host-controlled when commands are
     # supplied through comments, even when root repository settings may set them.
     "--pr_reviewer.max_number_of_calls=10",
